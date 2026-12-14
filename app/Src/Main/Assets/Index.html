@@ -1,0 +1,205 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:Roboto,Arial,sans-serif;-webkit-user-select:none;user-select:none}
+html,body{height:100%;background:#15181c;color:#d5dbe1;font-size:11px;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%}
+header{display:flex;gap:3px;padding:3px;background:#22272e;border-bottom:1px solid #000;align-items:center}
+button,select,input{background:#333a43;color:#e6ebf0;border:1px solid #0b0d0f;border-radius:2px;padding:5px 7px;font-size:11px}
+button.on{background:#1d6fb8}button.run{background:#1f7a3a}button.run.on{background:#b3362c}
+#info{margin-left:auto;text-align:right;color:#9aa6b2}
+main{flex:1;display:flex;min-height:0}
+#plots{flex:1;position:relative;background:#000;min-width:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+aside{width:152px;background:#22272e;border-left:1px solid #000;overflow-y:auto;padding:4px}
+fieldset{border:1px solid #454d57;margin-bottom:5px;padding:4px;display:flex;flex-direction:column;gap:3px}
+legend{color:#8fc4f5;padding:0 3px}
+label{display:flex;justify-content:space-between;align-items:center;gap:4px}
+aside select,aside input[type=number]{width:74px;padding:3px}
+input[type=range]{width:100%;padding:0}
+.row{display:flex;gap:3px}.row>*{flex:1}
+#meter{height:14px;background:#000;position:relative}#bar{height:100%;width:0;background:#39d353}
+#lvl{font-size:20px;text-align:center;font-weight:700}
+</style></head><body><div id="app">
+<header>
+<button id="run" class="run">START</button>
+<button data-view="rta" class="on">SPECTRUM</button><button data-view="spec">SPECTROGRAPH</button>
+<button data-view="tf">TRANSFER</button><button data-view="ir">IMPULSE</button>
+<button id="cap">CAPTURE</button><button id="clr">CLEAR</button>
+<div id="info">Siap</div>
+</header>
+<main>
+<div id="plots"><canvas id="cv"></canvas></div>
+<aside>
+<fieldset><legend>Level</legend><div id="lvl">-- </div><div id="meter"><div id="bar"></div></div>
+<label>Kalibrasi<input id="cal" type="number" value="0" step="1"></label></fieldset>
+<fieldset><legend>Generator</legend>
+<label>Sinyal<select id="gtype"><option value="pink">Pink</option><option value="white">White</option><option value="sine">Sine</option><option value="sweep">Sweep</option></select></label>
+<label>Hz<input id="gfreq" type="number" value="1000"></label>
+<label>Level<span id="gdbv">-24 dB</span></label><input id="gdb" type="range" min="-60" max="0" value="-24">
+<button id="gen">GEN OFF</button></fieldset>
+<fieldset><legend>Delay</legend>
+<label>ms<input id="dly" type="number" value="0" step="0.02"></label>
+<button id="find">DELAY FINDER</button></fieldset>
+<fieldset><legend>Ukur</legend>
+<label>Referensi<select id="refsrc"><option value="int">Generator</option><option value="ext">Input L</option></select></label>
+<label>FFT<select id="nfft"><option>4096</option><option>8192</option><option selected>16384</option><option>32768</option></select></label>
+<label>Rata2<select id="avg"><option>1</option><option>2</option><option>4</option><option selected>8</option><option>16</option><option value="0">Inf</option></select></label>
+<label>Smooth<select id="oct"><option value="0">Off</option><option value="3">1/3</option><option value="6">1/6</option><option value="12" selected>1/12</option><option value="24">1/24</option></select></label>
+<button id="rst">RESET AVG</button></fieldset>
+</aside></main></div>
+<script>
+const SR=48000,LEN=1<<17,$=i=>document.getElementById(i);
+const ring={m:new Float32Array(LEN),l:new Float32Array(LEN),g:new Float32Array(LEN)};
+let pos=0,total=0,running=false,genOn=false,view='rta',chans=1,cursor=null,fresh=0;
+let pw=null,H=null,acc=null,nAcc=0,ir=null,traces=[],clip=0;
+const COL=['#ffb020','#ff5cc8','#36d9e0','#b48cff','#ffffff'];
+const cv=$('cv'),cx=cv.getContext('2d'),sg=document.createElement('canvas'),sx=sg.getContext('2d');
+sg.width=600;sg.height=300;
+
+function fft(re,im,inv){const n=re.length;
+ for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;
+  if(i<j){let t=re[i];re[i]=re[j];re[j]=t;t=im[i];im[i]=im[j];im[j]=t}}
+ for(let len=2;len<=n;len<<=1){const a=(inv?2:-2)*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a),h=len>>1;
+  for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let k=i;k<i+h;k++){const q=k+h,
+   vr=re[q]*cr-im[q]*ci,vi=re[q]*ci+im[q]*cr;re[q]=re[k]-vr;im[q]=im[k]-vi;re[k]+=vr;im[k]+=vi;
+   const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t}}}}
+// n sampel terakhir, dimundurkan d sampel
+function take(buf,n,d){const o=new Float64Array(n);for(let i=0;i<n;i++)o[i]=buf[(pos-n-d+i+2*LEN)%LEN];return o}
+function spec(x){const n=x.length,im=new Float64Array(n);for(let i=0;i<n;i++)x[i]*=.5-.5*Math.cos(2*Math.PI*i/n);fft(x,im);return[x,im]}
+const refBuf=()=>$('refsrc').value==='ext'?ring.l:ring.g;
+const delaySamples=()=>Math.max(0,Math.min(65535,Math.round((+$('dly').value||0)*SR/1000)));
+function reset(){pw=null;acc=null;H=null;nAcc=0}
+
+function process(){
+ const n=+$('nfft').value,d=delaySamples(),A=+$('avg').value;
+ if(total<n)return;
+ nAcc++;const k=A?Math.max(1/A,1/nAcc):1/nAcc,h=n/2;
+ const [yr,yi]=spec(take(ring.m,n,0));
+ if(!pw||pw.length!==h){pw=new Float64Array(h);acc=null;nAcc=1}
+ const w=pw.every(v=>v===0)?1:k;
+ for(let i=0;i<h;i++){const p=(yr[i]*yr[i]+yi[i]*yi[i])*16/(n*n);pw[i]+=w*(p-pw[i])}
+ if(view==='spec')waterfall();
+ if(view!=='tf'||total<n+d)return;
+ const [xr,xi]=spec(take(refBuf(),n,d));
+ if(!acc||acc.xx.length!==h){acc={xx:new Float64Array(h),yy:new Float64Array(h),r:new Float64Array(h),i:new Float64Array(h),n:0}}
+ acc.n++;const t=A?Math.max(1/A,1/acc.n):1/acc.n;
+ for(let i=0;i<h;i++){
+  acc.xx[i]+=t*(xr[i]*xr[i]+xi[i]*xi[i]-acc.xx[i]);
+  acc.yy[i]+=t*(yr[i]*yr[i]+yi[i]*yi[i]-acc.yy[i]);
+  acc.r[i]+=t*(yr[i]*xr[i]+yi[i]*xi[i]-acc.r[i]);
+  acc.i[i]+=t*(yi[i]*xr[i]-yr[i]*xi[i]-acc.i[i]);
+ }
+ H=acc;
+}
+
+function findDelay(){
+ if(total<LEN){$('info').textContent='Tunggu 3 detik setelah START';return}
+ const xr=take(refBuf(),LEN,0),xi=new Float64Array(LEN),yr=take(ring.m,LEN,0),yi=new Float64Array(LEN);
+ yr.fill(0,0,LEN/2);
+ let ex=0,ey=0;for(let i=0;i<LEN;i++){ex+=xr[i]*xr[i];ey+=yr[i]*yr[i]}
+ if(ex<1e-4||ey<1e-4){$('info').textContent='Sinyal referensi / mic terlalu kecil';return}
+ fft(xr,xi);fft(yr,yi);
+ for(let i=0;i<LEN;i++){const r=yr[i]*xr[i]+yi[i]*xi[i],m=yi[i]*xr[i]-yr[i]*xi[i],g=Math.pow(Math.hypot(r,m)+1e-12,.7);yr[i]=r/g;yi[i]=m/g}
+ fft(yr,yi,true);
+ let best=0,bi=0,sum=0;for(let i=0;i<LEN/2;i++){const v=Math.abs(yr[i]);sum+=v*v;if(v>best){best=v;bi=i}}
+ const q=best/Math.sqrt(sum/(LEN/2)+1e-30);
+ ir={peak:bi,data:[]};
+ for(let i=-480;i<=1920;i++)ir.data.push(yr[(bi+i+LEN)%LEN]/best);
+ if(q<8){$('info').textContent='Delay tidak yakin, naikkan level lalu ulangi';return}
+ $('dly').value=(bi*1000/SR).toFixed(2);reset();
+ $('info').textContent='Delay '+(bi*1000/SR).toFixed(2)+' ms';
+}
+
+// ---- gambar ----
+const FL=20,FH=20000;
+const fx=(f,r)=>r.x+Math.log(f/FL)/Math.log(FH/FL)*r.w;
+const fmt=f=>f>=1000?(f/1000).toFixed(f%1000?2:0)+'k':Math.round(f);
+function grid(r,lo,hi,step,title){
+ cx.lineWidth=1;cx.font='10px sans-serif';
+ [20,31.5,63,125,250,500,1000,2000,4000,8000,16000].forEach(f=>{const x=fx(f,r);cx.strokeStyle='#2a3138';cx.beginPath();cx.moveTo(x,r.y);cx.lineTo(x,r.y+r.h);cx.stroke();cx.fillStyle='#7d8893';cx.textAlign='left';cx.fillText(fmt(f),x+2,r.y+r.h-3)});
+ for(let v=lo;v<=hi;v+=step){const y=r.y+(hi-v)/(hi-lo)*r.h;cx.strokeStyle=v===0?'#56616d':'#2a3138';cx.beginPath();cx.moveTo(r.x,y);cx.lineTo(r.x+r.w,y);cx.stroke();cx.fillStyle='#7d8893';if(v<hi)cx.fillText(v,r.x+2,y+10)}
+ cx.fillStyle='#8fc4f5';cx.textAlign='right';cx.fillText(title,r.x+r.w-4,r.y+11);
+}
+// titik frekuensi log, dirata-rata selebar smoothing
+function points(fn){const o=+$('oct').value||48,n=+$('nfft').value,bw=SR/n,out=[];
+ for(let f=FL;f<=FH*1.001;f*=Math.pow(2,1/48)){const half=Math.pow(2,.5/o);
+  let a=Math.max(1,Math.round(f/half/bw)),b=Math.min(n/2-1,Math.round(f*half/bw));if(b<a)b=a;out.push([f,fn(a,b)])}
+ return out}
+function line(r,pts,lo,hi,color,brk){cx.strokeStyle=color;cx.lineWidth=1.4;cx.beginPath();let on=false,last=0;
+ for(const [f,v] of pts){if(v==null||!isFinite(v)){on=false;continue}
+  const x=fx(f,r),y=r.y+Math.max(0,Math.min(1,(hi-v)/(hi-lo)))*r.h;
+  if(on&&!(brk&&Math.abs(v-last)>180))cx.lineTo(x,y);else cx.moveTo(x,y);on=true;last=v}
+ cx.stroke()}
+const rtaPts=()=>{const o=+$('oct').value,cal=+$('cal').value||0;
+ return points((a,b)=>{let s=0;for(let i=a;i<=b;i++)s+=pw[i];
+  // dengan smoothing: daya per pita (pink noise tampil rata); Off: per bin
+  return 10*Math.log10((o?s/1.5:s/(b-a+1))+1e-14)+cal})};
+function tfPts(){const out={mag:[],ph:[],co:[]},warm=H.n>=3;
+ const all=points((a,b)=>{let r=0,i=0,x=0,y=0;for(let k=a;k<=b;k++){r+=H.r[k];i+=H.i[k];x+=H.xx[k];y+=H.yy[k]}
+  if(x/(b-a+1)<1e-9)return null;return[10*Math.log10((r*r+i*i)/(x*x)+1e-20),Math.atan2(i,r)*180/Math.PI,(r*r+i*i)/(x*y+1e-30)]});
+ for(const [f,v] of all){const ok=v&&(!warm||v[2]>.15);out.mag.push([f,ok?v[0]:null]);out.ph.push([f,ok?v[1]:null]);out.co.push([f,v&&warm?v[2]*100:null])}
+ return out}
+function waterfall(){sx.drawImage(sg,0,1);
+ const pts=rtaPts(),cal=+$('cal').value||0,w=sg.width/pts.length;
+ pts.forEach((p,i)=>{const t=Math.max(0,Math.min(1,(p[1]-cal+90)/80));sx.fillStyle=`hsl(${240-240*t},95%,${t*55}%)`;sx.fillRect(i*w,0,w+1,1)})}
+
+function draw(){
+ const W=cv.clientWidth,Hh=cv.clientHeight,s=window.devicePixelRatio||1;
+ if(cv.width!==Math.round(W*s)){cv.width=Math.round(W*s)}if(cv.height!==Math.round(Hh*s)){cv.height=Math.round(Hh*s)}
+ cx.setTransform(s,0,0,s,0,0);cx.fillStyle='#000';cx.fillRect(0,0,W,Hh);
+ const full={x:0,y:0,w:W,h:Hh},cal=+$('cal').value||0;let read=null;
+ if(view==='rta'){const lo=cal-100,hi=cal;grid(full,lo,hi,10,cal?'Spectrum dB (kalibrasi)':'Spectrum dBFS');
+  traces.filter(t=>t.v==='rta').forEach(t=>line(full,t.p,lo,hi,t.c));
+  if(pw){const p=rtaPts();line(full,p,lo,hi,'#39d353');read=[p,'dB']}
+ }else if(view==='spec'){cx.imageSmoothingEnabled=false;cx.drawImage(sg,0,0,W,Hh);
+  cx.fillStyle='#fff';cx.font='10px sans-serif';cx.textAlign='center';[50,125,250,500,1000,2000,4000,8000].forEach(f=>cx.fillText(fmt(f),fx(f,full),Hh-3));
+ }else if(view==='tf'){const a={x:0,y:0,w:W,h:Hh*.56},b={x:0,y:Hh*.57,w:W,h:Hh*.43};
+  grid(a,-18,18,6,'Magnitude dB  |  merah: coherence %');grid(b,-180,180,90,'Phase derajat');
+  const saved=traces.filter(t=>t.v==='tf');saved.forEach(t=>{line(a,t.p,-18,18,t.c);line(b,t.ph,-180,180,t.c,true)});
+  if(H&&H.xx.length===+$('nfft').value/2){const p=tfPts();line(a,p.co,-100,100,'#e0483e');line(a,p.mag,-18,18,'#39d353');line(b,p.ph,-180,180,'#3fa7ff',true);read=[p.mag,'dB']}
+ }else{cx.fillStyle='#8fc4f5';cx.font='11px sans-serif';cx.textAlign='left';
+  cx.strokeStyle='#56616d';cx.beginPath();cx.moveTo(0,Hh/2);cx.lineTo(W,Hh/2);cx.stroke();
+  if(ir){cx.strokeStyle='#39d353';cx.beginPath();ir.data.forEach((v,i)=>{const x=i/(ir.data.length-1)*W,y=Hh/2-v*Hh*.45;i?cx.lineTo(x,y):cx.moveTo(x,y)});cx.stroke();
+   const ms=ir.peak*1000/SR;cx.fillText('Puncak '+ms.toFixed(2)+' ms  (≈ '+(ms*.343).toFixed(2)+' m, termasuk latensi HP)',6,14);
+   cx.fillStyle='#7d8893';cx.fillText('-10 ms',4,Hh-4);cx.textAlign='right';cx.fillText('+40 ms',W-4,Hh-4)}
+  else cx.fillText('Nyalakan generator + START, lalu tekan DELAY FINDER',10,20)}
+ if(cursor!=null&&(view==='rta'||view==='tf'||view==='spec')){
+  const f=FL*Math.pow(FH/FL,cursor/W);cx.strokeStyle='#ffffff88';cx.beginPath();cx.moveTo(cursor,0);cx.lineTo(cursor,Hh);cx.stroke();
+  let txt=fmt(Math.round(f))+' Hz';
+  if(read){const q=read[0].reduce((m,p)=>Math.abs(p[0]-f)<Math.abs(m[0]-f)?p:m);if(q[1]!=null)txt+='  '+q[1].toFixed(1)+' '+read[1]}
+  cx.fillStyle='#000c';cx.fillRect(W/2-70,2,140,16);cx.fillStyle='#fff';cx.textAlign='center';cx.font='11px sans-serif';cx.fillText(txt,W/2,14)}
+}
+
+function decode(s){const b=atob(s),o=new Float32Array(b.length/2);for(let i=0;i<o.length;i++){let v=b.charCodeAt(2*i)|b.charCodeAt(2*i+1)<<8;if(v>32767)v-=65536;o[i]=v/32768}return o}
+function feed(l,r,g){
+ // stereo: R = mic ukur, L = referensi
+ const m=chans===2&&$('refsrc').value==='ext'?r:l;let s=0,pk=0;
+ for(let i=0;i<m.length;i++){ring.m[pos]=m[i];ring.l[pos]=l[i];ring.g[pos]=g[i];pos=(pos+1)%LEN;s+=m[i]*m[i];pk=Math.max(pk,Math.abs(m[i]))}
+ total+=m.length;fresh+=m.length;
+ const db=10*Math.log10(s/m.length+1e-12);if(pk>.985)clip=Date.now();
+ const c=Date.now()-clip<1500;
+ $('lvl').textContent=c?'CLIP':(db+(+$('cal').value||0)).toFixed(1);$('bar').style.width=Math.max(0,100+db)+'%';$('bar').style.background=c?'#e0483e':'#39d353';
+}
+window.onPcm=(l,r,g)=>feed(decode(l),decode(r),decode(g));
+window.onStarted=(ch,name)=>{chans=ch;running=true;total=0;reset();$('run').textContent='STOP';$('run').classList.add('on');$('info').textContent=name+' | '+(ch===2?'2 channel':'mono')};
+window.onStopped=msg=>{running=false;$('run').textContent='START';$('run').classList.remove('on');if(msg)$('info').textContent=msg;
+ if(genOn&&!msg){genOn=false;showGen()}};
+
+const A=window.Android;
+function showGen(){$('gen').textContent=genOn?'GEN ON':'GEN OFF';$('gen').classList.toggle('on',genOn)}
+function sendGen(){$('gdbv').textContent=$('gdb').value+' dB';if(A)A.generator(genOn,$('gtype').value,+$('gfreq').value||1000,+$('gdb').value)}
+$('run').onclick=()=>{if(!A){$('info').textContent='Hanya jalan di aplikasi Android';return}if(running){A.stop();onStopped('Berhenti')}else A.start()};
+$('gen').onclick=()=>{genOn=!genOn;showGen();reset();sendGen()};
+['gtype','gfreq','gdb'].forEach(i=>$(i).oninput=sendGen);
+['nfft','avg','refsrc','dly','rst'].forEach(i=>$(i)[i==='rst'?'onclick':'onchange']=()=>{reset();ir=null});
+$('find').onclick=findDelay;
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;document.querySelectorAll('[data-view]').forEach(x=>x.classList.toggle('on',x===b));acc=null;H=null});
+$('cap').onclick=()=>{const c=COL[traces.length%COL.length];
+ if(view==='rta'&&pw)traces.push({v:'rta',c,p:rtaPts()});
+ else if(view==='tf'&&H){const p=tfPts();traces.push({v:'tf',c,p:p.mag,ph:p.ph})}
+ else return;if(traces.length>5)traces.shift();$('info').textContent='Trace disimpan ('+traces.length+')'};
+$('clr').onclick=()=>{traces=[];sx.clearRect(0,0,sg.width,sg.height)};
+cv.onpointerdown=cv.onpointermove=e=>{cursor=e.offsetX};cv.ondblclick=()=>cursor=null;
+setInterval(()=>{if(running&&fresh>=4096){fresh=0;process()}draw()},90);
+</script></body></html>
